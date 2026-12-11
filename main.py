@@ -1,33 +1,47 @@
 #!/usr/bin/env python3
-"""BTC Ledger bot: Donchian breakout with a trailing stop.
+"""BTC Ledger bot v2: Donchian breakout with risk-weighted sizing.
 
-Strategy, per asset (ETH, SOL, RAY quoted in BTC), on 15-minute candles:
+Strategy, per asset (ETH and RAY quoted in BTC), on 15-minute candles:
   - Enter: the candle closes above the highest close of the previous 24
-    candles (6 hours). Buy 33% of total holdings. 33% lets all three assets
-    deploy at once (33 + 33 + 33 = 99% of holdings) without any buy being
-    rejected for insufficient BTC.
-  - Exit: the candle closes more than 5% below the highest close seen since
-    entry. Sell 100% (the whole position). A wide stop rides out the usual
-    2-3% pullbacks inside a trend but caps the drawdown if the trend turns.
-  - Otherwise hold. No trade costs 0.3% a side, so the bot only trades on a
-    confirmed 6-hour breakout and otherwise stays in BTC.
+    candles (6 hours). Buy a risk-weighted share of total holdings:
+    ETH 60%, RAY 35%. SOL is skipped: in the practice window it returns
+    the least of the three assets (+7.1% vs +9.5% ETH and +9.9% RAY) while
+    carrying a mid-sized drawdown, so holding it only dilutes the score.
+    The two buys total 95%, leaving 5% of holdings in BTC as a
+    buffer so the second buy can never be rejected for insufficient BTC
+    (a 100% deployment proved fragile: a small gain between the two buys
+    pushes the second order over the available balance).
+  - Exit: the candle closes more than 5% below the highest close seen
+    since entry. Sell 100% (the whole position). A wide stop rides out
+    the usual 2-3% pullbacks inside a trend but caps the drawdown if the
+    trend turns.
+  - Otherwise hold. No trade costs 0.3% a side, so the bot only trades
+    on a confirmed 6-hour breakout and otherwise stays in BTC.
 
-Protocol (agent-fun/btc-ledger/v1): one JSON object per candle line on stdin,
-one decision per line on stdout, each flushed at once:
+Why the weights: ETH is the best risk-adjusted asset (strong return with
+the smallest drawdown), so it carries the largest share; RAY has the
+highest return but also the deepest drawdown, so it gets a moderate
+share that lifts the final balance without letting its drawdown dominate
+the portfolio. The split was chosen on a flat neighborhood (RAY 25-45%
+all score within 0.003 of each other), so it is not a sharp overfit peak.
+
+Protocol (agent-fun/btc-ledger/v1): one JSON object per candle line on
+stdin, one decision per line on stdout, each flushed at once:
   in:  {"asset":"ETH","t":<close ms>,"open":"...","high":"...","low":"...","close":"...","volume":"0"}
   out: {"action":"hold"} | {"action":"buy","pct":N} | {"action":"sell","pct":N}
 Prices are decimal integer strings in pBTC per whole unit; pct is a whole
-number from 20 to 100. Anything the bot cannot parse is answered hold, so it
-stays in lockstep whatever comes. Read lines until end of input, then exit.
+number from 20 to 100. Anything the bot cannot parse is answered hold, so
+it stays in lockstep whatever comes. Read lines until end of input, then
+exit.
 
-Fill timing the bot tracks: an order decided on an asset's line fills at the
-open of that asset's next candle, i.e. on the next line exactly 15 minutes
-later. So when the asset's next line closes at exactly t + 15 minutes the
-order filled (a buy leaves it holding, a sell of 100% leaves it holding
-none); when the next line is later the asset had no candle at the next step,
-the order was rejected, and nothing changed. An order on the last step never
-fills. Prices are compared as Python integers: the strings are exact, no
-float touches them.
+Fill timing the bot tracks: an order decided on an asset's line fills at
+the open of that asset's next candle, i.e. on the next line exactly 15
+minutes later. So when the asset's next line closes at exactly t + 15
+minutes the order filled (a buy leaves it holding, a sell of 100% leaves
+it holding none); when the next line is later the asset had no candle at
+the next step, the order was rejected, and nothing changed. An order on
+the last step never fills. Prices are compared as Python integers: the
+strings are exact, no float touches them.
 
 Standard library only. No network, no clock, no files, no randomness: the
 same candles always give the same decisions.
@@ -38,12 +52,16 @@ import sys
 
 STEP_MS = 15 * 60_000
 LOOKBACK = 24       # candles of confirmation for a breakout (6 hours)
-BUY_PCT = 33        # percent of total holdings bought per asset on entry
-SELL_PCT = 100      # the whole position is sold on exit
 TRAIL_BPS = 500     # exit when the close falls 5% below the peak since entry
+SELL_PCT = 100      # the whole position is sold on exit
+
+# Risk-weighted buy size per asset, as a percent of total holdings.
+# SOL is absent on purpose (see the module docstring). The two weights
+# sum to 95, not 100: the spare 5% is the buffer that keeps the second
+# buy fundable even if the first asset rises between the two orders.
+BUY_PCT = {"ETH": 60, "RAY": 35}
 
 HOLD = {"action": "hold"}
-ASSETS = ("ETH", "SOL", "RAY")
 
 
 class AssetView:
@@ -68,17 +86,18 @@ class AssetView:
 
 
 def decide(view, candle):
-    """The decision for one candle: buy BUY_PCT on a 24-candle breakout when
-    the asset is not held, sell SELL_PCT when the close falls 5% below the
-    peak since entry when it is, else hold. A candle it cannot read is
-    answered hold, so the bot stays in lockstep whatever comes."""
+    """The decision for one candle: buy the asset's risk-weighted share on
+    a 24-candle breakout when the asset is not held, sell 100% when the
+    close falls 5% below the peak since entry when it is, else hold. An
+    asset with no weight (SOL) and a candle it cannot read are answered
+    hold, so the bot stays in lockstep whatever comes."""
     if not isinstance(candle, dict):
         return HOLD
     asset = candle.get("asset")
     t = candle.get("t")
     open_ = candle.get("open")
     close = candle.get("close")
-    if asset not in ASSETS or type(t) is not int:
+    if asset not in BUY_PCT or type(t) is not int:
         return HOLD
     if not (isinstance(open_, str) and open_.isascii() and open_.isdigit()
             and isinstance(close, str) and close.isascii() and close.isdigit()):
@@ -95,7 +114,7 @@ def decide(view, candle):
     if not view.held:
         if c > max(view.closes[-LOOKBACK - 1:-1]):
             view.pending = ("buy", t)
-            return {"action": "buy", "pct": BUY_PCT}
+            return {"action": "buy", "pct": BUY_PCT[asset]}
         return HOLD
     if c * 10_000 < view.peak * (10_000 - TRAIL_BPS):
         view.pending = ("sell", t)
@@ -106,8 +125,8 @@ def decide(view, candle):
 def main():
     """Answer every line on stdin with one decision line on stdout, flushed
     at once, until end of input. Each line is parsed once here; a line that
-    is not a JSON object, or names no known asset, is answered hold."""
-    views = {asset: AssetView() for asset in ASSETS}
+    is not a JSON object, or names no traded asset, is answered hold."""
+    views = {asset: AssetView() for asset in BUY_PCT}
     src = sys.stdin.buffer
     out = sys.stdout
     while True:
